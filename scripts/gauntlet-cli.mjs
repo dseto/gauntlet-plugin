@@ -7,7 +7,7 @@
  *
  * Subcommands: init, lock-acceptance, skip-acceptance, next-iteration, record-verdict, rollback-to-best,
  * close, status.
- * The gate transitions (cmdGateAttempt, cmdBuilderPassed, cmdMark) are exported for the stop gate hook
+ * The gate transitions (cmdGateAttempt, cmdGateFailed, cmdBuilderPassed, cmdMark) are exported for the stop gate hook
  * only and are deliberately not reachable from the command line.
  *
  * Proof of a requirement, strongest first:
@@ -25,7 +25,8 @@
  * @property {number} score
  * @property {Record<string, number>} breakdown
  * @property {string[]} blockers critic blockers plus one per requirement that is not proven
- * @property {string[]} gaps
+ * @property {unknown[]} gaps strings, or objects {text, kind?: 'defect'|'improvement'}
+ * @property {string[]} [open_defects] defect gaps left open when the last iteration was approved
  * @property {Requirement[]} [requirements] per-requirement verdict of the critic
  * @property {string[]} [unproven] ids of requirements that are not met with executed evidence
  */
@@ -74,6 +75,7 @@
  * @property {Record<string, TestCounts>} [baseline_counts] per test command, from the junit report at init
  * @property {number} [plateau_window] iterations the best score may stay flat (default 3)
  * @property {number | null} gate_passed_iteration
+ * @property {number | null} [gate_passed_attempts] gate attempts used by the run that passed (for status)
  * @property {string | null} builder_summary_sha256
  * @property {string | null} [gate_tree] git tree hash of the working tree that passed the gate
  * @property {{ iteration: number | null, score: number, sha: string | null }} best
@@ -84,6 +86,7 @@
  * @property {string[]} [requirement_ids] numbered requirements found in the reference at init; every report must cover them
  * @property {Acceptance} [acceptance] acceptance-test phase (absent in loops started before it existed)
  * @property {Record<string, Outcome> | null} [gate_results] junit outcomes of the gate run, by `command::classname::name`
+ * @property {{ attempt: number, check: string, log: string }} [last_gate_failure] why the last gate attempt failed (cleared when the gate passes)
  */
 /**
  * @typedef {object} CheckCommand
@@ -724,6 +727,22 @@ export function validateSummary(s, iteration) {
   for (const k of ['changed_files', 'tests_added', 'remaining_risks']) if (!s || !Array.isArray(s[k])) e.push(`${k} must be an array`);
   return e;
 }
+/** Allowed values of the optional `kind` of a gap; absent means improvement. */
+const GAP_KINDS = ['defect', 'improvement'];
+/** @param {any} g @returns {string} text of a gap (string or object) */
+function gapText(g) {
+  if (typeof g === 'string') return g;
+  if (g && typeof g === 'object') return String(g.text || g.description || g.gap || JSON.stringify(g));
+  return String(g);
+}
+/**
+ * Defect gaps (crash, wrong output, contract deviation) of a validated report.
+ * @param {unknown[]} gaps
+ * @returns {string[]} their texts
+ */
+export function defectGaps(gaps) {
+  return (gaps || []).filter((/** @type {any} */ g) => g && typeof g === 'object' && g.kind === 'defect').map(gapText);
+}
 /**
  * Validates critic_report.json: schema v1, iteration, scores keys/ranges per rubric, lists, requirements.
  * @param {any} r parsed report
@@ -746,6 +765,11 @@ export function validateReport(r, iteration, rubric, requiredIds) {
   }
   if (!r || !Array.isArray(r.blockers)) e.push('blockers must be an array');
   if (!r || !Array.isArray(r.gaps) || r.gaps.length > 3) e.push('gaps must be an array with at most 3 items');
+  else r.gaps.forEach((/** @type {any} */ g, /** @type {number} */ i) => {
+    if (g && typeof g === 'object' && g.kind !== undefined && !GAP_KINDS.includes(g.kind)) {
+      e.push(`gaps[${i}].kind must be one of: ${GAP_KINDS.join(', ')} (got ${JSON.stringify(g.kind)})`);
+    }
+  });
   if (!r || !Array.isArray(r.evidence) || r.evidence.length === 0) e.push('evidence must be a non-empty array');
   e.push(...validateRequirements(r ? r.requirements : undefined, requiredIds));
   return e;
@@ -1072,9 +1096,29 @@ export function cmdBuilderPassed(results) {
   sc.builder_summary_sha256 = sha256File(P.summary);
   sc.gate_tree = worktreeTreeHash();
   sc.gate_results = results && Object.keys(results).length ? results : null;
+  sc.gate_passed_attempts = sc.gate_attempts_current;
   sc.gate_attempts_current = 0;
+  delete sc.last_gate_failure;
   save(sc);
   return `[GAUNTLET] gate passed for iteration ${sc.gate_passed_iteration}`;
+}
+
+/**
+ * Records why the current gate attempt failed, so the orchestrator and the next builder can read it from the
+ * scorecard (the hook's stderr does not always reach them). The last allowed attempt ends the loop as
+ * GATE_FAILED at once, instead of one stop later. No-op when nothing is running.
+ * @param {string} check name of the failed check
+ * @param {string} log details (cut to 2000 chars)
+ * @returns {string} message
+ */
+export function cmdGateFailed(check, log) {
+  const sc = loadScorecard();
+  if (!sc || sc.loop_state !== 'running') return '[GAUNTLET] no running loop; gate failure not recorded';
+  const attempt = Number.isFinite(sc.gate_attempts_current) ? sc.gate_attempts_current : 0;
+  sc.last_gate_failure = { attempt, check: String(check).slice(0, 80), log: String(log == null ? '' : log).slice(0, 2000) };
+  if (attempt >= sc.gate_max_attempts) terminal(sc, 'GATE_FAILED', `builder failed the gate ${sc.gate_max_attempts} times; last failure: ${check}`);
+  save(sc);
+  return `[GAUNTLET] gate attempt ${attempt}/${sc.gate_max_attempts} failed: ${check}`;
 }
 
 /**
@@ -1111,13 +1155,17 @@ export function cmdSpecConflict() {
   }
   if (!Array.isArray(d.conflicts) || d.conflicts.length === 0) fail('[GAUNTLET] FAIL spec_conflict.json needs at least one conflict');
   const locked = sc.acceptance.tests || {};
-  const known = new Set([...Object.keys(locked), ...Object.values(locked).flat()]);
+  // Locked test ids as a results-like map, so matchTests accepts the full id, a classname::name suffix or the bare name.
+  const lockedIds = Object.fromEntries(Object.values(locked).flat().map((id) => [id, /** @type {Outcome} */ ('pass')]));
   for (const c of d.conflicts) {
     if (!c || typeof c !== 'object' || !Array.isArray(c.tests) || c.tests.length === 0) {
       fail('[GAUNTLET] FAIL each conflict must list the locked tests or requirement ids it involves ("tests": [...])');
     }
-    const unknown = c.tests.filter((t) => typeof t !== 'string' || !known.has(t));
-    if (unknown.length) fail(`[GAUNTLET] FAIL conflict names something that is not a locked test or requirement: ${unknown.join(', ')}`);
+    const unknown = c.tests.filter((t) => typeof t !== 'string' || !(Object.hasOwn(locked, t) || matchTests(lockedIds, t).length));
+    if (unknown.length) {
+      fail(`[GAUNTLET] FAIL conflict names something that is not a locked test or requirement: ${unknown.join(', ')}. `
+        + 'Accepted: a requirement id (R1), a test name (test_r1_x), a classname::name suffix or the full junit id (as in status "gate-proven by locked tests")');
+    }
     if (typeof c.reason !== 'string' || c.reason.trim().length < 40) {
       fail('[GAUNTLET] FAIL each conflict needs a reason of at least 40 characters explaining the contradiction');
     }
@@ -1125,8 +1173,8 @@ export function cmdSpecConflict() {
   const summary = d.conflicts.map((c) => c.tests.join(' + ')).join('; ');
   terminal(sc, 'HALTED_SPEC_CONFLICT', `spec conflict: ${summary}`); save(sc);
   const lines = d.conflicts.map((c) => ` - ${c.tests.join(' + ')}: ${String(c.reason).replace(/[^\x20-\x7e]/g, '?')}`);
-  return ['[GAUNTLET] status HALTED_SPEC_CONFLICT: the locked acceptance tests cannot all pass', ...lines,
-    'next: the spec needs a fix by the user; then close and init again with a new component name'].join('\n');
+  return ['[GAUNTLET] status HALTED_SPEC_CONFLICT: the locked acceptance tests cannot all pass (the fix may be in a locked test or in the reference)', ...lines,
+    'next: the spec or a locked test needs a fix by the user; then close and init again with a new component name'].join('\n');
 }
 
 /**
@@ -1191,7 +1239,15 @@ export function cmdRecordVerdict() {
   const requirements = resolveProof(report.requirements, sc.gate_results, locked);
   const unproven = requirements.filter((r) => !r.proven);
   // A requirement that is not proven is a blocker, so the next builder attacks it and approval is impossible.
-  const blockers = [...report.blockers, ...unproven.map((r) => `${r.id} not proven (${r.status}, ${r.method}): ${r.evidence}`)];
+  // Defect gaps block approval while iterations remain (the next builder gets them like blockers);
+  // on the last iteration they cannot be fixed anymore, so they are reported as open defects instead.
+  const defects = defectGaps(report.gaps);
+  const lastIteration = n >= sc.max_iterations;
+  const blockers = [
+    ...report.blockers,
+    ...unproven.map((r) => `${r.id} not proven (${r.status}, ${r.method}): ${r.evidence}`),
+    ...(lastIteration ? [] : defects.map((d) => `defect: ${d}`)),
+  ];
   // Harness files (.claude/) never ride along with an iteration commit; rollback excludes them too.
   git(['add', '-A', '--', ...COMMIT_SPEC]);
   git(['commit', '--allow-empty', '--no-verify', '-m', `gauntlet: iter ${n} score ${score}`]);
@@ -1201,12 +1257,15 @@ export function cmdRecordVerdict() {
   sc.attempts.push({
     iteration: n, sha, builder_summary: summary.summary, score, breakdown: report.scores, blockers, gaps: report.gaps,
     requirements, unproven: unproven.map((r) => r.id),
+    ...(lastIteration && defects.length ? { open_defects: defects } : {}),
   });
   sc.score_history.push(score);
   if (score > sc.best.score) sc.best = { iteration: n, score, sha };
   sc.gate_attempts_current = 0;
+  sc.gate_passed_attempts = null;
   sc.gate_tree = null;
   sc.gate_results = null;
+  delete sc.last_gate_failure;
 
   const dest = path.join(P.history, `iter-${n}`);
   fs.mkdirSync(dest, { recursive: true });
@@ -1215,11 +1274,13 @@ export function cmdRecordVerdict() {
   fs.mkdirSync(P.inbox, { recursive: true });
 
   const unprovenNote = unproven.length ? `${unproven.length} requirement(s) not proven: ${unproven.map((r) => r.id).join(', ')}` : '';
-  if (score >= sc.pass_threshold && blockers.length === 0) terminal(sc, 'APPROVED');
+  const defectNote = lastIteration && defects.length ? `approved with ${defects.length} open defects: ${defects.join('; ')}` : '';
+  if (score >= sc.pass_threshold && blockers.length === 0) terminal(sc, 'APPROVED', defectNote || undefined);
   else if (sc.iteration >= sc.max_iterations) terminal(sc, 'HALTED_MAX_ITER', unprovenNote || undefined);
   else if (isPlateau(sc.score_history, sc.plateau_epsilon, sc.plateau_window || 3)) terminal(sc, 'HALTED_PLATEAU', unprovenNote || undefined);
   save(sc);
-  return `[GAUNTLET] iteration ${n} score ${score} -> ${sc.status}` + (unprovenNote ? ` (${unprovenNote})` : ` (all ${requirements.length} requirements proven)`);
+  return `[GAUNTLET] iteration ${n} score ${score} -> ${sc.status}` + (unprovenNote ? ` (${unprovenNote})` : ` (all ${requirements.length} requirements proven)`)
+    + (sc.status === 'APPROVED' && defectNote ? ` (${defectNote})` : '');
 }
 
 /**
@@ -1260,10 +1321,13 @@ export function cmdStatus() {
   const sc = loadScorecard();
   if (!sc) return 'loop_state: idle (no scorecard)';
   const pending = sc.loop_state === 'running' && sc.acceptance && sc.acceptance.state === 'pending';
+  // Only while this iteration's gate has not passed: a stale record must not send the orchestrator back to the builder.
+  const gatePassed = sc.loop_state === 'running' && sc.gate_passed_iteration === sc.iteration + 1;
+  const gf = sc.loop_state === 'running' && !gatePassed ? sc.last_gate_failure : undefined;
   const next = pending
     ? 'next: dispatch gauntlet:spec-tester, then run lock-acceptance'
     : sc.loop_state === 'running'
-      ? `next: run builder for iteration ${sc.iteration + 1}`
+      ? (gatePassed ? `next: dispatch gauntlet:critic for iteration ${sc.iteration + 1}, then record-verdict` : gf ? `next: re-dispatch builder for iteration ${sc.iteration + 1} with the gate failure above` : `next: run builder for iteration ${sc.iteration + 1}`)
       : 'next: present report with the evidence of every requirement; then rollback-to-best (if applicable) or close';
   const last = sc.attempts.length ? sc.attempts[sc.attempts.length - 1] : null;
   const ids = [...(sc.requirement_ids || [])];
@@ -1286,8 +1350,10 @@ export function cmdStatus() {
     `component: ${sc.component}  branch: ${sc.branch}`,
     `loop_state: ${sc.loop_state}  status: ${sc.status}${sc.halt_reason ? ` (${sc.halt_reason})` : ''}`,
     `iteration: ${sc.iteration}/${sc.max_iterations}  threshold: ${sc.pass_threshold}  gate attempts: ${sc.gate_attempts_current}/${sc.gate_max_attempts}`,
+    ...(gatePassed ? [`gate: passed for iteration ${sc.iteration + 1} (attempts used: ${sc.gate_passed_attempts || 0}/${sc.gate_max_attempts})`] : []),
     `scores: [${sc.score_history.join(', ')}]  best: ${sc.best.iteration === null ? 'none' : `iter ${sc.best.iteration} = ${sc.best.score}`}`,
     ...(sc.attempts.length ? [`last blockers: ${JSON.stringify(sc.attempts[sc.attempts.length - 1].blockers)}`, `last gaps: ${JSON.stringify(sc.attempts[sc.attempts.length - 1].gaps)}`] : []),
+    ...(gf ? [`last gate failure (attempt ${gf.attempt}/${sc.gate_max_attempts}): ${gf.check}: ${gf.log.replace(/\s+/g, ' ').trim().slice(0, 600)}`] : []),
     ...evidence,
     ...(sc.warnings && sc.warnings.length ? [`warnings: ${sc.warnings.join('; ')}`] : []),
     next,
