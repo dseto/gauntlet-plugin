@@ -82,6 +82,7 @@
  * @property {number[]} score_history
  * @property {Attempt[]} attempts
  * @property {string[]} [warnings]
+ * @property {string[]} [flaky_tests] failed once and passed on the rerun at the last gate or lock; warnings, not blockers
  * @property {string} [halt_reason]
  * @property {string[]} [requirement_ids] numbered requirements found in the reference at init; every report must cover them
  * @property {Acceptance} [acceptance] acceptance-test phase (absent in loops started before it existed)
@@ -469,6 +470,36 @@ export function runChecks(cfg, kind) {
     if (r.status === 'fail') { out.status = 'fail'; out.failed.push(...r.failed); }
   }
   return out;
+}
+
+/**
+ * Ids of the acceptance test cases (from the manifest names) that fail in a run: the red tests of the phase.
+ * @param {Record<string, Outcome>} results junit outcomes of one run
+ * @param {AcceptanceManifest} manifest the spec-tester's manifest
+ * @returns {Set<string>} failing case ids
+ */
+function redCases(results, manifest) {
+  const red = new Set();
+  for (const t of manifest.tests) for (const n of t.names) for (const id of matchTests(results, n)) if (results[id] === 'fail') red.add(id);
+  return red;
+}
+
+/**
+ * Runs the test commands. When `unexpectedIn` names failures in a run, the suite runs once more: a failure
+ * that does not repeat is flaky (a warning), so only failures that repeat block. A rerun costs nothing when
+ * nothing fails.
+ * @param {any} cfg discovery config
+ * @param {(run: ReturnType<typeof runChecks>) => string[]} unexpectedIn failing test ids that count for the caller
+ * @returns {{ run: ReturnType<typeof runChecks>, blocking: string[], flaky: string[] }} run: the last run, whose results are pinned
+ */
+export function runTestsRetry(cfg, unexpectedIn) {
+  const first = runChecks(cfg, 'test');
+  const fresh = unexpectedIn(first);
+  if (first.status === 'infra' || !fresh.length) return { run: first, blocking: fresh, flaky: [] };
+  const second = runChecks(cfg, 'test');
+  if (second.status === 'infra') return { run: second, blocking: [], flaky: [] };
+  const again = new Set(unexpectedIn(second));
+  return { run: second, blocking: fresh.filter((id) => again.has(id)), flaky: fresh.filter((id) => !again.has(id)) };
 }
 
 // ---------- reference lock ----------
@@ -975,7 +1006,12 @@ export function cmdLockAcceptance() {
   const build = runChecks(cfg, 'build');
   if (build.status === 'infra') fail('[GAUNTLET] FAIL build infra error:\n' + build.log.slice(-2000));
   if (build.status === 'fail') fail('[GAUNTLET] FAIL the acceptance tests break the build; they must compile and fail at run time\n' + build.log.slice(-2000));
-  const tests = runChecks(cfg, 'test');
+  const baseline = new Set(sc.baseline_failures || []);
+  // Red tests of this manifest may fail; any other failure of a test that passed at the baseline is a problem (unless flaky).
+  const { run: tests, blocking, flaky } = runTestsRetry(cfg, (run) => {
+    const red = redCases(run.results, manifest);
+    return run.failed.filter((id) => !baseline.has(id) && !red.has(id));
+  });
   if (tests.status === 'infra') fail('[GAUNTLET] FAIL test infra error:\n' + tests.log.slice(-2000));
 
   // Scope is checked after the run, so files the new tests leave behind are caught too.
@@ -1013,9 +1049,7 @@ export function cmdLockAcceptance() {
     locked[t.id] = cases;
     if (t.preexisting) preexisting.push(t.id);
   }
-  const baseline = new Set(sc.baseline_failures || []);
-  const broken = tests.failed.filter((id) => !baseline.has(id) && !red.includes(id));
-  if (broken.length) problems.push(`tests that passed at the baseline now fail: ${broken.join(', ')}`);
+  if (blocking.length) problems.push(`tests that passed at the baseline now fail: ${blocking.join(', ')}`);
   const drops = testCountDrops(sc.baseline_counts, tests.counts);
   if (drops.length) problems.push(`fewer tests executed than at the baseline: ${drops.join('; ')}`);
   if (problems.length) fail('[GAUNTLET] FAIL acceptance tests not locked:\n' + problems.map((p) => ' - ' + p).join('\n'));
@@ -1032,6 +1066,7 @@ export function cmdLockAcceptance() {
   sc.acceptance = { state: 'locked', tests: locked, not_testable: notTestable, preexisting, files: hashes, sha };
   sc.baseline_failures = [...(sc.baseline_failures || []), ...red];
   sc.baseline_counts = tests.counts;
+  sc.flaky_tests = flaky;
   const dest = path.join(P.history, 'acceptance');
   fs.mkdirSync(dest, { recursive: true });
   fs.copyFileSync(P.manifest, path.join(dest, path.basename(P.manifest)));
@@ -1101,6 +1136,20 @@ export function cmdBuilderPassed(results) {
   delete sc.last_gate_failure;
   save(sc);
   return `[GAUNTLET] gate passed for iteration ${sc.gate_passed_iteration}`;
+}
+
+/**
+ * Stores the tests that failed once and passed on the rerun, replacing the previous list. Shown by status.
+ * No-op when nothing is running.
+ * @param {string[]} ids
+ * @returns {void}
+ */
+export function cmdFlakyTests(ids) {
+  const sc = loadScorecard();
+  if (!sc || sc.loop_state !== 'running') return;
+  // Defensive: the list comes from junit parsing; keep only strings and cap it so the scorecard stays small.
+  sc.flaky_tests = Array.isArray(ids) ? ids.filter((id) => typeof id === 'string').slice(0, 50) : [];
+  save(sc);
 }
 
 /**
@@ -1323,7 +1372,9 @@ export function cmdStatus() {
   const pending = sc.loop_state === 'running' && sc.acceptance && sc.acceptance.state === 'pending';
   // Only while this iteration's gate has not passed: a stale record must not send the orchestrator back to the builder.
   const gatePassed = sc.loop_state === 'running' && sc.gate_passed_iteration === sc.iteration + 1;
-  const gf = sc.loop_state === 'running' && !gatePassed ? sc.last_gate_failure : undefined;
+  // A loop that ended at the gate keeps its last failure, so the orchestrator can report why it stopped.
+  const gateEnded = sc.loop_state === 'terminal' && sc.status === 'GATE_FAILED';
+  const gf = (sc.loop_state === 'running' && !gatePassed) || gateEnded ? sc.last_gate_failure : undefined;
   const next = pending
     ? 'next: dispatch gauntlet:spec-tester, then run lock-acceptance'
     : sc.loop_state === 'running'
@@ -1356,6 +1407,7 @@ export function cmdStatus() {
     ...(gf ? [`last gate failure (attempt ${gf.attempt}/${sc.gate_max_attempts}): ${gf.check}: ${gf.log.replace(/\s+/g, ' ').trim().slice(0, 600)}`] : []),
     ...evidence,
     ...(sc.warnings && sc.warnings.length ? [`warnings: ${sc.warnings.join('; ')}`] : []),
+    ...(sc.flaky_tests && sc.flaky_tests.length ? [`flaky tests (failed once, passed on rerun; not blocking): ${sc.flaky_tests.join(', ')}`] : []),
     next,
   ].join('\n');
 }
