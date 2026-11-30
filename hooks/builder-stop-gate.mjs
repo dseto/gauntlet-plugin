@@ -3,7 +3,7 @@
  * SubagentStop hook (matcher: builder) - quality gate for the Gauntlet builder.
  *
  * Checks, in order: reference lock, acceptance-test lock, anti-cheat diff, build, tests (failures outside
- * the baseline, and fewer executed tests than the baseline), builder_summary.json. On success the checked
+ * the baseline that repeat on a rerun, and fewer executed tests than the baseline), builder_summary.json. On success the checked
  * working tree is pinned by hash and the junit outcomes are stored for record-verdict. Locked acceptance
  * tests that still fail do not fail the gate (they are baseline failures); they leave their requirement
  * unproven at the verdict. exit 2 keeps the builder working, bounded by gate_max_attempts. Every failure is also
@@ -16,8 +16,8 @@ import fs from 'node:fs';
 import { isOff, isEnabled, isBuilderAgent, readInput, truncate, debugLog } from './lib/common.mjs';
 import { antiCheat } from './anti-cheat-diff.mjs';
 import {
-  ROOT, P, loadScorecard, loadConfig, readJson, verifyRefLock, verifyAcceptanceLock, runChecks, validateSummary,
-  cmdGateAttempt, cmdGateFailed, cmdBuilderPassed, cmdMark, cmdSpecConflict, gateStillValid, testCountDrops,
+  ROOT, P, loadScorecard, loadConfig, readJson, verifyRefLock, verifyAcceptanceLock, runChecks, runTestsRetry, validateSummary,
+  cmdGateAttempt, cmdGateFailed, cmdBuilderPassed, cmdFlakyTests, cmdMark, cmdSpecConflict, gateStillValid, testCountDrops,
 } from '../scripts/gauntlet-cli.mjs';
 
 /**
@@ -102,11 +102,12 @@ function runGate(input) {
   if (build.status === 'infra') infra('build: ' + build.log);
   if (build.status === 'fail') failGate(k, 'build', build.log);
 
-  const tests = runChecks(cfg, 'test');
-  if (tests.status === 'infra') infra('tests: ' + tests.log);
   const baseline = new Set(Array.isArray(sc.baseline_failures) ? sc.baseline_failures : []);
-  const fresh = tests.failed.filter((id) => !baseline.has(id));
-  if (fresh.length) failGate(k, 'tests', `new failures:\n${fresh.join('\n')}\n${tests.log}`);
+  // A new failure blocks only when the rerun repeats it; one that passes on the rerun is a flaky warning.
+  const { run: tests, blocking, flaky } = runTestsRetry(cfg, (run) => run.failed.filter((id) => !baseline.has(id)));
+  if (tests.status === 'infra') infra('tests: ' + tests.log);
+  cmdFlakyTests(flaky);
+  if (blocking.length) failGate(k, 'tests', `new failures:\n${blocking.join('\n')}\n${tests.log}`);
   const drops = testCountDrops(sc.baseline_counts, tests.counts);
   if (drops.length) {
     failGate(k, 'tests', 'fewer tests executed than at the baseline (tests removed from collection, skipped, xfail or deselected). '

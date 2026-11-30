@@ -9,7 +9,7 @@ A single Claude session that builds something and then judges its own work tends
 
 - **Spec-tester** (`gauntlet:spec-tester`) runs once, before any implementation, and writes one acceptance test per numbered requirement of the reference. The CLI locks them only if they **fail** now (red), except tests marked `preexisting`, which must pass; then it commits and hash-locks them. The builder must make them pass and can never edit them while the loop runs.
 - **Builder** (`gauntlet:builder`) implements one iteration toward a concrete reference and may not commit or touch `.gauntlet/` state.
-- **Stop gate** (a hook, not a prompt) runs when the builder finishes: reference lock, anti-cheat diff, build, tests. After three failed attempts in a row, the next stop (the 4th) marks the loop `GATE_FAILED` without running the checks.
+- **Stop gate** (a hook, not a prompt) runs when the builder finishes: reference lock, anti-cheat diff, build, tests. A new test failure runs the suite once more: only a failure that repeats blocks, and one that passes on the rerun is listed as a flaky warning in `status`. After three failed attempts in a row, the next stop (the 4th) marks the loop `GATE_FAILED` without running the checks; `status` then shows the last gate failure.
 - **Critic** (`gauntlet:critic`) scores the artifact against a rubric without reading the builder's own story (instructed, not technically enforced), and lists blockers and gaps.
 - **State machine CLI** decides what happens next: approve, iterate, or halt. The agents never decide that.
 

@@ -26,11 +26,13 @@ const r = JSON.parse(fs.readFileSync('results.json', 'utf8'));
 if (r.junk) fs.writeFileSync('junk.txt', String(Date.now()));
 const all = [...r.cases];
 if (fs.existsSync('tests')) for (const f of fs.readdirSync('tests').sort()) if (f.endsWith('.json')) all.push(...JSON.parse(fs.readFileSync('tests/' + f, 'utf8')));
-const outcome = (c) => (c.requires ? (fs.existsSync(c.requires) ? 'pass' : 'fail') : c.outcome);
-const body = all.map((c) => '<testcase classname="t" name="' + c.name + '">'
-  + (outcome(c) === 'fail' ? '<failure/>' : outcome(c) === 'skip' ? '<skipped/>' : '') + '</testcase>').join('');
+// A case with \`flaky: <marker file>\` fails on its first run and passes on the next (the marker records the first run).
+const outcome = (c) => (c.requires ? (fs.existsSync(c.requires) ? 'pass' : 'fail') : c.flaky ? (fs.existsSync(c.flaky) ? 'pass' : 'fail') : c.outcome);
+const res = all.map((c) => { const o = outcome(c); if (c.flaky && !fs.existsSync(c.flaky)) fs.writeFileSync(c.flaky, ''); return [c, o]; });
+const body = res.map(([c, o]) => '<testcase classname="t" name="' + c.name + '">'
+  + (o === 'fail' ? '<failure/>' : o === 'skip' ? '<skipped/>' : '') + '</testcase>').join('');
 if (out) fs.writeFileSync(out, '<testsuite>' + body + '</testsuite>');
-process.exit(all.some((c) => outcome(c) === 'fail') ? 1 : 0);
+process.exit(res.some(([, o]) => o === 'fail') ? 1 : 0);
 `;
 
 /** @param {string} dir @param {string[]} args */
@@ -683,11 +685,43 @@ test('gate failure: the third failure marks GATE_FAILED at once', () => {
     assert.equal(sc.status, 'GATE_FAILED');
     assert.match(sc.halt_reason, /tests/);
     assert.equal(sc.last_gate_failure.attempt, 3);
-    assert.match(cli(dir, 'status').out, /GATE_FAILED/);
-    assert.doesNotMatch(cli(dir, 'status').out, /last gate failure/, 'a finished loop does not ask for a re-dispatch');
+    const endedStatus = cli(dir, 'status').out;
+    assert.match(endedStatus, /GATE_FAILED/);
+    assert.match(endedStatus, /^last gate failure \(attempt 3\/3\): tests: new failures:/m, 'the ended loop shows why the gate stopped');
+    assert.doesNotMatch(endedStatus, /next: re-dispatch builder/, 'a finished loop does not ask for a re-dispatch');
     const breaker = node(dir, BREAKER, [], JSON.stringify({ tool_input: { subagent_type: 'gauntlet:builder' } }));
     assert.equal(breaker.code, 2, 'no further builder after GATE_FAILED');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('gate: a failure that passes on the rerun is a flaky warning, not an attempt', () => {
+  const dir = makeProject();
+  const marker = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'gauntlet-flaky-')), 'ran-once');
+  try {
+    assert.equal(cli(dir, 'init', 'comp', 'ref.md').code, 0);
+    builderWork(dir, 1);
+    write(dir, 'results.json', { cases: [...cases('pass', 'pass', 'pass'), { name: 'flaky_t', flaky: marker }] });
+    const ok = gate(dir);
+    assert.equal(ok.code, 0, ok.out);
+    assert.equal(scorecard(dir).gate_passed_attempts, 1, 'the rerun did not spend an attempt');
+    assert.ok(scorecard(dir).flaky_tests.some((id) => id.endsWith('flaky_t')), JSON.stringify(scorecard(dir).flaky_tests));
+    assert.match(cli(dir, 'status').out, /^flaky tests \(failed once, passed on rerun; not blocking\): .*flaky_t$/m);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(path.dirname(marker), { recursive: true, force: true }); }
+});
+
+test('gate: a test that fails on the rerun too blocks, while a flaky one only warns', () => {
+  const dir = makeProject();
+  const marker = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'gauntlet-flaky-')), 'ran-once');
+  try {
+    assert.equal(cli(dir, 'init', 'comp', 'ref.md').code, 0);
+    builderWork(dir, 1);
+    write(dir, 'results.json', { cases: [...cases('pass', 'pass', 'pass'), { name: 'always_t', outcome: 'fail' }, { name: 'flaky_t', flaky: marker }] });
+    const failed = gate(dir);
+    assert.equal(failed.code, 2, failed.out);
+    assert.match(failed.out, /new failures:\nunit::t::always_t\n(?!unit::t::flaky_t)/, failed.out);
+    assert.equal(scorecard(dir).last_gate_failure.attempt, 1);
+    assert.ok(scorecard(dir).flaky_tests.some((id) => id.endsWith('flaky_t')));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(path.dirname(marker), { recursive: true, force: true }); }
 });
 
 test('bash-guard: the inbox folder itself is writable', () => {
