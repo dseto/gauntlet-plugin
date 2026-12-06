@@ -14,7 +14,8 @@ import { runGuard, readInput, loadConfig, normalizePath, classifyPath, block, as
 const SECRET_RE = /(^|[\s"'`\/\\=(:,;])\.env(\.[\w.-]+)?(?=$|[\s"'`)\],;|&<>])/gi;
 const ALLOWED_ENV = /^\.env\.(example|sample|template)$/i;
 const WRITE_VERB_RE = /(^|[\s(])(rm|del|erase|rmdir|rd|mv|cp|move|copy|xcopy|robocopy|remove-item|move-item|copy-item|rename-item|set-content|add-content|out-file|new-item|clear-content|tee|touch|mkdir|truncate)\b|\bsed\s+(-\w*\s+)*-i/i;
-const REDIRECT_TARGET_RE = /\d*>{1,2}(?!&)\s*([^\s;|&<>()]+)/g;
+// `=>`, `->` and `>=` (arrow functions, comparisons in `node -e`) are not redirects.
+const REDIRECT_TARGET_RE = /(?<![=\-<>])\d*>{1,2}(?![&=])\s*([^\s;|&<>()]+)/g;
 const RM_RECURSIVE_RE = /(^|[\s;|&(])rm\s+(-\w*r\w*f\w*|-\w*f\w*r\w*|-r\s+-f|-f\s+-r|--recursive)\b|remove-item\b[^;|&]*-recurse|\brmdir\s+\/s\b|\brd\s+\/s\b/i;
 const DESTRUCTIVE_GIT_RE = /\bgit\s+(reset\s+--hard|clean\s+-\w*f|checkout\s+--\s+\.|checkout\s+\.(\s|$)|stash\s+(drop|clear)|restore\s+(--\S+\s+)*\.(\s|$))/i;
 const FORCE_PUSH_RE = /\bgit\s+push\b[^;|&]*(\s--force(-with-lease)?\b|\s-f\b|\s\+\S+)/i;
@@ -23,7 +24,8 @@ const NULL_SINK_RE = /^(\/dev\/null|nul|\$null)$/i;
 const BLOCKED_CLASSES = new Set(['protected', 'claude', 'gauntlet', 'secret', 'acceptance']);
 
 /**
- * True when an absolute path is under a temp dir or the user's ~/.claude (scratchpad, memory).
+ * True when an absolute path is under a temp dir or ~/.claude/projects (memory). The rest of ~/.claude
+ * (settings, hooks, plugins, agents) is blocked: writing there could switch the harness off.
  * @param {string} token absolute path token
  * @returns {boolean}
  */
@@ -38,7 +40,7 @@ function underAllowedOutside(token) {
     if (m) raw = path.join(os.tmpdir(), m[1] || '');
   }
   const target = norm(raw);
-  const roots = [os.tmpdir(), process.env.TEMP, process.env.TMP, path.join(os.homedir(), '.claude')]
+  const roots = [os.tmpdir(), process.env.TEMP, process.env.TMP, path.join(os.homedir(), '.claude', 'projects')]
     .filter((r) => typeof r === 'string' && r.length > 0)
     .map((r) => norm(/** @type {string} */ (r)));
   return roots.some((r) => target === r || target.startsWith(r + path.sep));
@@ -90,7 +92,8 @@ function checkTarget(raw, cfg, mkdirOnly = false) {
   if (!looksPath) return;
   const rel = normalizePath(t.replace(/^~/, os.homedir()));
   const cls = classifyPath(rel, cfg);
-  if (cls === 'outside' && looksAbsolute && !underAllowedOutside(t)) {
+  // Relative paths that resolve outside the project (`../x`) are blocked too; only absolute temp/memory paths pass.
+  if (cls === 'outside' && (!looksAbsolute || !underAllowedOutside(t))) {
     block(`[HARNESS] BLOCKED: write-like command touches a path outside the project: ${t}. Ask the user.`);
   }
   if (mkdirOnly && rel === '.gauntlet/inbox') return;

@@ -12,7 +12,7 @@ Ele serve para três coisas:
 
 | Mecanismo | Natureza |
 |---|---|
-| `bash-guard` | heurístico (regex sobre o comando, tools `Bash` e `PowerShell`); bloqueia best-effort. Só caminhos absolutos fora do projeto são bloqueados; escape relativo (`../`) e `~/.claude` passam |
+| `bash-guard` | heurístico (regex sobre o comando, tools `Bash` e `PowerShell`); bloqueia best-effort. Escrita fora do projeto é bloqueada, por caminho relativo (`../`) ou absoluto; só passam a pasta temporária do sistema e `~/.claude/projects/` (memória) |
 | `file-guard` | confiável para as ferramentas Edit/Write; não cobre escrita via processos filhos |
 | `fast-file-check` | roda **depois** da edição e **não reverte** o arquivo; só devolve o erro ao agente |
 | `anti-cheat-diff` | heurístico (regex + contagem de asserts); cobre `skip`/`xfail` do pytest e as formas de tirar testes da coleta (`collect_ignore`, hooks em `conftest.py`, `--deselect`) |
@@ -84,6 +84,7 @@ Use só quando houver uma tarefa com **referência concreta**: spec, mockup, sa�
 - **Árvore limpa.** Faça commit dos arquivos do harness antes do primeiro `/gauntlet`, porque o `init` exige isso.
 - Build e testes passando. Testes que já falham ficam registrados na baseline e não bloqueiam o builder; build quebrado bloqueia o `init`.
 - **Build e testes não podem sujar a árvore.** O que eles geram (cache, cobertura, relatórios, saída de build) precisa estar no `.gitignore`. Se `git status` mostrar algo depois da baseline, o `init` recusa.
+- Testes de tempo que falham só sob carga paralela: dê ao comando de teste `"rerun_args": ["--lf", "-n", "0"]` em `discovery.json` (pytest com xdist). Depois de uma falha nova, o gate repete só os testes que falharam, em série; sem o campo, repete a suíte inteira. Com o cache do pytest desligado, `--lf` roda tudo em série e pode estourar o timeout do comando.
 - No Windows, comandos `.cmd`/`.bat` (`npm`, `npx`, `pnpm`, `yarn`) podem ser escritos pelo nome em `discovery.json`; o CLI os executa via `cmd.exe`.
 
 ### Iniciar, continuar, encerrar

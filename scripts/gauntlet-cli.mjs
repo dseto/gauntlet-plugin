@@ -96,6 +96,8 @@
  * @property {string[]} cmd executable + arguments (no shell)
  * @property {number} [seconds] duration measured at discovery (timeout = max(60, 2x))
  * @property {'pytest'} [junit] reporter used to extract failing test ids
+ * @property {string[]} [rerun_args] arguments appended to `cmd` for the rerun after a new failure (e.g. pytest
+ *   `["--lf", "-n", "0"]`: only the tests that failed, serially); without it the rerun repeats the whole command
  */
 /** @typedef {{ tests: number, skipped: number }} TestCounts collected test cases and how many were skipped (xfail included) */
 /**
@@ -454,15 +456,16 @@ function cmdList(cfg, kind) {
  * Runs all commands of a kind. Stops at the first infra failure.
  * @param {any} cfg discovery config
  * @param {'build'|'test'} kind
+ * @param {boolean} [rerun] append each command's `rerun_args` (the rerun after a new failure)
  * @returns {CheckResult & { warnings: string[], counts: Record<string, TestCounts>, results: Record<string, Outcome> }}
  */
-export function runChecks(cfg, kind) {
+export function runChecks(cfg, kind, rerun = false) {
   const list = cmdList(cfg, kind);
   if (!list.length) return { status: 'ok', failed: [], log: '', warnings: [`${kind} command is NONE; skipped`], counts: {}, results: {} };
   /** @type {CheckResult & { warnings: string[], counts: Record<string, TestCounts>, results: Record<string, Outcome> }} */
   const out = { status: 'ok', failed: [], log: '', warnings: [], counts: {}, results: {} };
   for (const c of list) {
-    const r = runCommand(c);
+    const r = runCommand(rerun && hasRerunArgs(c) ? { ...c, cmd: [...c.cmd, ...c.rerun_args] } : c);
     out.log += `--- ${c.name} (${r.status})\n${r.log}\n`;
     Object.assign(out.counts, r.counts || {});
     Object.assign(out.results, r.results || {});
@@ -496,10 +499,40 @@ export function runTestsRetry(cfg, unexpectedIn) {
   const first = runChecks(cfg, 'test');
   const fresh = unexpectedIn(first);
   if (first.status === 'infra' || !fresh.length) return { run: first, blocking: fresh, flaky: [] };
-  const second = runChecks(cfg, 'test');
+  const second = runChecks(cfg, 'test', true);
   if (second.status === 'infra') return { run: second, blocking: [], flaky: [] };
-  const again = new Set(unexpectedIn(second));
-  return { run: second, blocking: fresh.filter((id) => again.has(id)), flaky: fresh.filter((id) => !again.has(id)) };
+  const run = mergeRerun(first, second, cmdList(cfg, 'test').filter(hasRerunArgs).map((c) => c.name));
+  const again = new Set(unexpectedIn(run));
+  return { run, blocking: fresh.filter((id) => again.has(id)), flaky: fresh.filter((id) => !again.has(id)) };
+}
+
+/** @param {any} c command config @returns {boolean} true when the command reruns with its own arguments */
+function hasRerunArgs(c) {
+  return Array.isArray(c && c.rerun_args) && c.rerun_args.length > 0 && c.rerun_args.every((a) => typeof a === 'string');
+}
+
+/**
+ * Combines the full first run with a rerun in which commands with `rerun_args` ran only part of their tests:
+ * for those commands the outcomes of the first run stay unless the rerun ran the case again, and the
+ * counts stay the first run's. A failure that the rerun did not run again still counts (fail-closed).
+ * Commands without `rerun_args` ran in full again, so the rerun alone decides them, as before.
+ * @param {ReturnType<typeof runChecks>} first
+ * @param {ReturnType<typeof runChecks>} second
+ * @param {string[]} partial names of the commands rerun with `rerun_args`
+ * @returns {ReturnType<typeof runChecks>}
+ */
+export function mergeRerun(first, second, partial) {
+  if (!partial.length) return second;
+  /** @param {string} id */
+  const inPartial = (id) => partial.some((n) => id.startsWith(`${n}::`));
+  const results = { ...first.results, ...second.results };
+  const counts = { ...second.counts };
+  for (const n of partial) if (first.counts[n]) counts[n] = first.counts[n];
+  const failed = [
+    ...second.failed.filter((id) => !inPartial(id)),
+    ...first.failed.filter((id) => inPartial(id) && (id.endsWith('::<command>') ? second.failed.includes(id) : results[id] !== 'pass')),
+  ];
+  return { ...second, status: failed.length ? 'fail' : 'ok', failed, counts, results };
 }
 
 // ---------- reference lock ----------
