@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   isPlateau, parseJunit, testCountDrops, spawnPlan, extractRequirementIds, unprovenRequirements, validateRequirements,
-  matchTests, combinedOutcome, resolveProof, validateTestIds, validateManifest,
+  matchTests, combinedOutcome, resolveProof, validateTestIds, validateManifest, mergeRerun,
 } from '../scripts/gauntlet-cli.mjs';
 import { antiCheat, isTestFile } from '../hooks/anti-cheat-diff.mjs';
 
@@ -24,11 +24,14 @@ import fs from 'node:fs';
 const out = (process.argv.find((a) => a.startsWith('--junitxml=')) || '').slice('--junitxml='.length);
 const r = JSON.parse(fs.readFileSync('results.json', 'utf8'));
 if (r.junk) fs.writeFileSync('junk.txt', String(Date.now()));
-const all = [...r.cases];
+let all = [...r.cases];
 if (fs.existsSync('tests')) for (const f of fs.readdirSync('tests').sort()) if (f.endsWith('.json')) all.push(...JSON.parse(fs.readFileSync('tests/' + f, 'utf8')));
+// With \`lf: <file>\` (outside the project), --lf runs only the cases that failed last time, like pytest's cache.
+if (r.lf && process.argv.includes('--lf') && fs.existsSync(r.lf)) { const last = JSON.parse(fs.readFileSync(r.lf, 'utf8')); all = all.filter((c) => last.includes(c.name)); }
 // A case with \`flaky: <marker file>\` fails on its first run and passes on the next (the marker records the first run).
 const outcome = (c) => (c.requires ? (fs.existsSync(c.requires) ? 'pass' : 'fail') : c.flaky ? (fs.existsSync(c.flaky) ? 'pass' : 'fail') : c.outcome);
 const res = all.map((c) => { const o = outcome(c); if (c.flaky && !fs.existsSync(c.flaky)) fs.writeFileSync(c.flaky, ''); return [c, o]; });
+if (r.lf) fs.writeFileSync(r.lf, JSON.stringify(res.filter(([, o]) => o === 'fail').map(([c]) => c.name)));
 const body = res.map(([c, o]) => '<testcase classname="t" name="' + c.name + '">'
   + (o === 'fail' ? '<failure/>' : o === 'skip' ? '<skipped/>' : '') + '</testcase>').join('');
 if (out) fs.writeFileSync(out, '<testsuite>' + body + '</testsuite>');
@@ -734,10 +737,84 @@ test('bash-guard: the inbox folder itself is writable', () => {
       assert.equal(r.code, 0, `${c}: ${r.out}`);
     }
     // Copying out of the inbox only reads it (the source is not a write target), so it is allowed.
-    assert.equal(guard('cp -r .gauntlet/inbox ../gone').code, 0);
+    assert.equal(guard('cp -r .gauntlet/inbox backup/gone').code, 0);
     // Only creating the folder is allowed: moving or deleting it, writing into it, or walking out of it, is not.
     for (const c of ['mkdir .gauntlet/other', 'rm -rf .gauntlet', 'mv .gauntlet/inbox ../gone', 'mv x .gauntlet/inbox',
       'cp x .gauntlet/inbox', 'mkdir -p .gauntlet/inbox/..']) {
+      const r = guard(c);
+      assert.equal(r.code, 2, `${c}: ${r.out}`);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+/** Project whose test command reruns only the failed tests (`rerun_args`), with an lf file outside the project. */
+function makeRerunProject() {
+  const dir = makeProject();
+  const lf = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'gauntlet-lf-')), 'lf.json');
+  write(dir, '.claude/harness/discovery.json', {
+    schema_version: 1, secret_files: [], protected_files: [], hook_payload: { pretooluse_agent_type: true },
+    commands: { build: 'NONE', test: [{ name: 'unit', cmd: [process.execPath, 'fakepytest.mjs'], junit: 'pytest', rerun_args: ['--lf'] }] },
+  });
+  write(dir, 'results.json', { cases: cases('pass', 'pass', 'pass'), lf });
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'rerun args']);
+  return { dir, lf, cleanup: () => { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(path.dirname(lf), { recursive: true, force: true }); } };
+}
+
+test('gate: with rerun_args the rerun runs only the failed tests and keeps the full results and counts', () => {
+  const { dir, lf, cleanup } = makeRerunProject();
+  const marker = path.join(path.dirname(lf), 'ran-once');
+  try {
+    assert.equal(cli(dir, 'init', 'comp', 'ref.md').code, 0);
+    builderWork(dir, 1);
+    write(dir, 'results.json', { cases: [...cases('pass', 'pass', 'pass'), { name: 'flaky_t', flaky: marker }], lf });
+    const ok = gate(dir);
+    // A partial rerun alone would report 1 executed test and fail the count check; the merge keeps the first run's count.
+    assert.equal(ok.code, 0, ok.out);
+    assert.deepEqual(JSON.parse(fs.readFileSync(lf, 'utf8')), [], 'the last run was the rerun of flaky_t only, and it passed');
+    const sc = scorecard(dir);
+    assert.equal(sc.gate_passed_attempts, 1);
+    assert.ok(sc.flaky_tests.some((/** @type {string} */ id) => id.endsWith('flaky_t')));
+    assert.equal(sc.gate_results['unit::t::case0'], 'pass', 'results of tests that were not rerun are kept');
+    assert.equal(sc.gate_results['unit::t::flaky_t'], 'pass');
+  } finally { cleanup(); }
+});
+
+test('gate: with rerun_args a failure that repeats on the rerun still blocks', () => {
+  const { dir, lf, cleanup } = makeRerunProject();
+  try {
+    assert.equal(cli(dir, 'init', 'comp', 'ref.md').code, 0);
+    builderWork(dir, 1);
+    write(dir, 'results.json', { cases: [...cases('pass', 'pass', 'pass'), { name: 'always_t', outcome: 'fail' }], lf });
+    const failed = gate(dir);
+    assert.equal(failed.code, 2, failed.out);
+    assert.match(failed.out, /new failures:\nunit::t::always_t\n/, failed.out);
+    assert.deepEqual(JSON.parse(fs.readFileSync(lf, 'utf8')), ['always_t'], 'the rerun ran only the failed test');
+  } finally { cleanup(); }
+});
+
+test('rerun merge: a failure the rerun did not run again, or a rerun without a report, still counts', () => {
+  const first = { status: 'fail', failed: ['unit::t::a', 'other::<command>'], log: '', warnings: [],
+    counts: { unit: { tests: 3, skipped: 0 } }, results: { 'unit::t::a': 'fail', 'unit::t::b': 'pass' } };
+  const crashed = { status: 'fail', failed: ['unit::<command>', 'other::<command>'], log: '', warnings: [], counts: {}, results: {} };
+  const m = mergeRerun(/** @type {any} */ (first), /** @type {any} */ (crashed), ['unit']);
+  assert.deepEqual(m.failed.sort(), ['other::<command>', 'unit::t::a'], 'the failed case is kept; the full command decides itself');
+  assert.deepEqual(m.counts, { unit: { tests: 3, skipped: 0 } }, 'counts of the partial command come from the full run');
+  assert.equal(mergeRerun(/** @type {any} */ (first), /** @type {any} */ (crashed), []), crashed, 'without rerun_args the rerun decides alone');
+});
+
+test('bash-guard: arrows are not redirects; ../ escapes and ~/.claude outside projects/ are blocked', () => {
+  const dir = makeProject();
+  try {
+    const BASH_GUARD = path.join(HERE, '..', 'hooks', 'bash-guard.mjs');
+    const guard = (/** @type {string} */ command) => node(dir, BASH_GUARD, [], JSON.stringify({ tool_name: 'Bash', tool_input: { command } }));
+    for (const c of ['node -e "[1].filter(x => /gate/i.test(String(x)))"', 'node -e "if (a >= /x/.source.length) {}"', 'ls src 2>/dev/null',
+      'echo hi > out/x.txt', `echo hi > ${path.join(os.tmpdir(), 'x.txt')}`, 'echo note > ~/.claude/projects/p/memory/x.md']) {
+      const r = guard(c);
+      assert.equal(r.code, 0, `${c}: ${r.out}`);
+    }
+    for (const c of ['echo hi > ../outside.txt', 'cp a ../b', 'mv src/app.js ../../x.js', 'echo {} > ~/.claude/settings.json',
+      'cp x ~/.claude/plugins/y', 'echo hi > /etc/x']) {
       const r = guard(c);
       assert.equal(r.code, 2, `${c}: ${r.out}`);
     }
